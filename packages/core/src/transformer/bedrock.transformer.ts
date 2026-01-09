@@ -258,12 +258,13 @@ export class BedrockTransformer implements Transformer {
             json: t.function.parameters
           }
         }
-      }))
+      })),
+      toolChoice: this.mapToolChoice(request.tool_choice, request.model)
     } : undefined;
 
     const maxTokens = request.max_tokens && request.max_tokens > 8192 ? 8192 : request.max_tokens;
 
-    return {
+    const input: any = {
       modelId: request.model,
       messages: alternatingMessages,
       system: systemText ? [{ text: systemText }] : undefined,
@@ -273,6 +274,58 @@ export class BedrockTransformer implements Transformer {
       },
       toolConfig,
     };
+
+    // Support thinking mode for models that support it (DeepSeek V3, Claude 3.7, etc.)
+    // Note: For DeepSeek V3.1, it's recommended to disable thinking mode when using tools
+    // for better reliability, as per research.
+    const isDeepSeek = request.model.includes("deepseek");
+    const hasTools = request.tools && request.tools.length > 0;
+
+    if (request.reasoning && request.reasoning.max_tokens) {
+      if (!(isDeepSeek && hasTools)) {
+        input.additionalModelRequestFields = {
+          thinking: {
+            type: "enabled",
+            budget_tokens: request.reasoning.max_tokens,
+          }
+        };
+      }
+    }
+
+    return input;
+  }
+
+  private mapToolChoice(toolChoice: any, modelId: string): any {
+    if (!toolChoice || toolChoice === "auto") {
+      return { auto: {} };
+    }
+
+    // According to research, DeepSeek on Bedrock is most stable with "auto".
+    if (modelId.includes("deepseek")) {
+      return { auto: {} };
+    }
+
+    if (toolChoice === "any" || toolChoice === "required") {
+      return { any: {} };
+    }
+
+    if (typeof toolChoice === "object" && toolChoice.type === "function") {
+      return {
+        tool: {
+          name: toolChoice.function.name
+        }
+      };
+    }
+
+    if (typeof toolChoice === "string") {
+      return {
+        tool: {
+          name: toolChoice
+        }
+      };
+    }
+
+    return { auto: {} };
   }
 
   private extractSystemText(request: UnifiedChatRequest): string {
@@ -347,6 +400,15 @@ export class BedrockTransformer implements Transformer {
               content: innerContent,
               status: c.is_error ? "error" : "success",
             },
+          });
+        } else if (c.type === "thinking") {
+          blocks.push({
+            reasoningContent: {
+              reasoningText: {
+                text: c.thinking,
+                signature: c.signature
+              }
+            } as any
           });
         }
       });
@@ -430,6 +492,8 @@ export class BedrockTransformer implements Transformer {
         let finalStopReason = "end_turn";
         let hasStartedAnyContentBlock = false;
         let fullResponseText = "";
+        let isThinking = false;
+        let textBuffer = "";
 
         try {
           for await (const chunk of bedrockStream) {
@@ -454,6 +518,12 @@ export class BedrockTransformer implements Transformer {
                     input: {},
                   },
                 });
+              } else if (start.reasoningContent) {
+                enqueue("content_block_start", {
+                  type: "content_block_start",
+                  index: index,
+                  content_block: { type: "thinking", thinking: "" },
+                });
               } else {
                 enqueue("content_block_start", {
                   type: "content_block_start",
@@ -468,23 +538,117 @@ export class BedrockTransformer implements Transformer {
               const delta = chunk.contentBlockDelta.delta;
               const index = chunk.contentBlockDelta.index ?? currentContentIndex;
 
-              // Force start a text block if a delta arrives without a start event
+              // Force start a content block if a delta arrives without a start event
               if (!hasStartedAnyContentBlock) {
-                enqueue("content_block_start", {
-                  type: "content_block_start",
-                  index: index,
-                  content_block: { type: "text", text: "" },
-                });
+                if (delta.reasoningContent) {
+                  enqueue("content_block_start", {
+                    type: "content_block_start",
+                    index: index,
+                    content_block: { type: "thinking", thinking: "" },
+                  });
+                } else {
+                  enqueue("content_block_start", {
+                    type: "content_block_start",
+                    index: index,
+                    content_block: { type: "text", text: "" },
+                  });
+                }
                 hasStartedAnyContentBlock = true;
+              }
+
+              // Handle reasoning content (native field in Bedrock)
+              if (delta.reasoningContent?.text) {
+                enqueue("content_block_delta", {
+                  type: "content_block_delta",
+                  index: index,
+                  delta: { type: "thinking_delta", thinking: delta.reasoningContent.text },
+                });
+                continue;
               }
 
               if (delta.text) {
                 fullResponseText += delta.text;
-                enqueue("content_block_delta", {
-                  type: "content_block_delta",
-                  index: index,
-                  delta: { type: "text_delta", text: delta.text },
-                });
+                textBuffer += delta.text;
+
+                // Handle <think> tags for models like DeepSeek V3 that put thinking in text
+                while (textBuffer.length > 0) {
+                  if (!isThinking) {
+                    const thinkStartIdx = textBuffer.indexOf("<think>");
+                    if (thinkStartIdx !== -1) {
+                      // Text before <think>
+                      const beforeThink = textBuffer.substring(0, thinkStartIdx);
+                      if (beforeThink) {
+                        enqueue("content_block_delta", {
+                          type: "content_block_delta",
+                          index: index,
+                          delta: { type: "text_delta", text: beforeThink },
+                        });
+                      }
+                      isThinking = true;
+                      textBuffer = textBuffer.substring(thinkStartIdx + 7);
+                    } else {
+                      // No <think> tag found yet, but check if we have a partial tag at the end
+                      const partialTagMatch = textBuffer.match(/<t?h?i?n?k?$/);
+                      if (partialTagMatch && partialTagMatch.index !== undefined) {
+                        const safeText = textBuffer.substring(0, partialTagMatch.index);
+                        if (safeText) {
+                          enqueue("content_block_delta", {
+                            type: "content_block_delta",
+                            index: index,
+                            delta: { type: "text_delta", text: safeText },
+                          });
+                        }
+                        textBuffer = textBuffer.substring(partialTagMatch.index);
+                        break; // Stop while loop
+                      } else {
+                        enqueue("content_block_delta", {
+                          type: "content_block_delta",
+                          index: index,
+                          delta: { type: "text_delta", text: textBuffer },
+                        });
+                        textBuffer = "";
+                      }
+                    }
+                  } else {
+                    const thinkEndIdx = textBuffer.indexOf("</think>");
+                    if (thinkEndIdx !== -1) {
+                      // Thinking content until </think>
+                      const thinkingContent = textBuffer.substring(0, thinkEndIdx);
+                      if (thinkingContent) {
+                        enqueue("content_block_delta", {
+                          type: "content_block_delta",
+                          index: index,
+                          delta: { type: "thinking_delta", thinking: thinkingContent },
+                        });
+                      }
+                      isThinking = false;
+                      textBuffer = textBuffer.substring(thinkEndIdx + 8);
+                    } else {
+                      // No </think> tag found yet, but check if we have a partial tag at the end
+                      // which could be the start of </think>
+                      const partialTagMatch = textBuffer.match(/<(\/t?h?i?n?k?)?$/);
+                      if (partialTagMatch && partialTagMatch.index !== undefined) {
+                        const safeThinking = textBuffer.substring(0, partialTagMatch.index);
+                        if (safeThinking) {
+                          enqueue("content_block_delta", {
+                            type: "content_block_delta",
+                            index: index,
+                            delta: { type: "thinking_delta", thinking: safeThinking },
+                          });
+                        }
+                        textBuffer = textBuffer.substring(partialTagMatch.index);
+                        break; // Stop while loop
+                      } else {
+                        enqueue("content_block_delta", {
+                          type: "content_block_delta",
+                          index: index,
+                          delta: { type: "thinking_delta", thinking: textBuffer },
+                        });
+                        textBuffer = "";
+                      }
+                    }
+                  }
+                }
               } else if (delta.toolUse) {
                 enqueue("content_block_delta", {
                   type: "content_block_delta",
@@ -567,8 +731,47 @@ export class BedrockTransformer implements Transformer {
     const bedrockContent = response.output?.message?.content || [];
 
     bedrockContent.forEach((block: any) => {
+      if (block.reasoningContent?.reasoningText?.text) {
+        content.push({ 
+          type: "thinking", 
+          thinking: block.reasoningContent.reasoningText.text,
+          signature: block.reasoningContent.reasoningText.signature
+        });
+      }
+
       if (block.text) {
-        content.push({ type: "text", text: block.text });
+        let text = block.text;
+        let currentIsThinking = false;
+
+        while (text.length > 0) {
+          if (!currentIsThinking) {
+            const thinkStartIdx = text.indexOf("<think>");
+            if (thinkStartIdx !== -1) {
+              const beforeThink = text.substring(0, thinkStartIdx);
+              if (beforeThink.trim()) {
+                content.push({ type: "text", text: beforeThink });
+              }
+              currentIsThinking = true;
+              text = text.substring(thinkStartIdx + 7);
+            } else {
+              content.push({ type: "text", text: text });
+              break;
+            }
+          } else {
+            const thinkEndIdx = text.indexOf("</think>");
+            if (thinkEndIdx !== -1) {
+              const thinkingContent = text.substring(0, thinkEndIdx);
+              if (thinkingContent.trim()) {
+                content.push({ type: "thinking", thinking: thinkingContent });
+              }
+              currentIsThinking = false;
+              text = text.substring(thinkEndIdx + 8);
+            } else {
+              content.push({ type: "thinking", thinking: text });
+              break;
+            }
+          }
+        }
       } else if (block.toolUse) {
         content.push({
           type: "tool_use",

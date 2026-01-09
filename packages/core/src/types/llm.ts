@@ -42,7 +42,13 @@ export interface ImageContent {
   media_type: string;
 }
 
-export type MessageContent = TextContent | ImageContent;
+export interface ThinkingContent {
+  type: "thinking";
+  thinking: string;
+  signature?: string;
+}
+
+export type MessageContent = TextContent | ImageContent | ThinkingContent;
 
 // 统一的消息接口
 export interface UnifiedMessage {
