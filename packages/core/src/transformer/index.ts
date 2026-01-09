@@ -1,6 +1,7 @@
 import { AnthropicTransformer } from "./anthropic.transformer";
 import { GeminiTransformer } from "./gemini.transformer";
 import { VertexGeminiTransformer } from "./vertex-gemini.transformer";
+import { BedrockTransformer } from "./bedrock.transformer";
 import { DeepseekTransformer } from "./deepseek.transformer";
 import { TooluseTransformer } from "./tooluse.transformer";
 import { OpenrouterTransformer } from "./openrouter.transformer";
@@ -21,25 +22,26 @@ import { OpenAIResponsesTransformer } from "./openai.responses.transformer";
 import { ForceReasoningTransformer } from "./forcereasoning.transformer"
 
 export default {
-  AnthropicTransformer,
-  GeminiTransformer,
-  VertexGeminiTransformer,
-  VertexClaudeTransformer,
-  DeepseekTransformer,
-  TooluseTransformer,
-  OpenrouterTransformer,
-  OpenAITransformer,
-  MaxTokenTransformer,
-  GroqTransformer,
-  CleancacheTransformer,
-  EnhanceToolTransformer,
-  ReasoningTransformer,
-  SamplingTransformer,
-  MaxCompletionTokens,
-  CerebrasTransformer,
-  StreamOptionsTransformer,
-  CustomParamsTransformer,
-  VercelTransformer,
-  OpenAIResponsesTransformer,
-  ForceReasoningTransformer
+  "AnthropicTransformer": AnthropicTransformer,
+  "GeminiTransformer": GeminiTransformer,
+  "VertexGeminiTransformer": VertexGeminiTransformer,
+  "VertexClaudeTransformer": VertexClaudeTransformer,
+  "BedrockTransformer": BedrockTransformer,
+  "DeepseekTransformer": DeepseekTransformer,
+  "TooluseTransformer": TooluseTransformer,
+  "OpenrouterTransformer": OpenrouterTransformer,
+  "OpenAITransformer": OpenAITransformer,
+  "MaxTokenTransformer": MaxTokenTransformer,
+  "GroqTransformer": GroqTransformer,
+  "CleancacheTransformer": CleancacheTransformer,
+  "EnhanceToolTransformer": EnhanceToolTransformer,
+  "ReasoningTransformer": ReasoningTransformer,
+  "SamplingTransformer": SamplingTransformer,
+  "MaxCompletionTokens": MaxCompletionTokens,
+  "CerebrasTransformer": CerebrasTransformer,
+  "StreamOptionsTransformer": StreamOptionsTransformer,
+  "CustomParamsTransformer": CustomParamsTransformer,
+  "VercelTransformer": VercelTransformer,
+  "OpenAIResponsesTransformer": OpenAIResponsesTransformer,
+  "ForceReasoningTransformer": ForceReasoningTransformer
 };

@@ -79,7 +79,7 @@ class Server {
       ...fastifyOptions,
       logger: fastifyOptions.logger ?? true,
     });
-    this.configService = new ConfigService(options);
+    this.configService = new ConfigService(options, this.app.log);
     this.transformerService = new TransformerService(
       this.configService,
       this.app.log
@@ -142,7 +142,7 @@ class Server {
         fastify.decorate('tokenizerService', this.tokenizerService);
         // Add router hook for main namespace
         fastify.addHook('preHandler', async (req: any, reply: any) => {
-          const url = new URL(`http://127.0.0.1${req.url}`);
+          const url = new URL(req.url, 'http://127.0.0.1');
           if (url.pathname.endsWith("/v1/messages")) {
             await router(req, reply, {
               configService: this.configService,
@@ -183,7 +183,7 @@ class Server {
       fastify.decorate('tokenizerService', tokenizerService);
       // Add router hook for namespace
       fastify.addHook('preHandler', async (req: any, reply: any) => {
-        const url = new URL(`http://127.0.0.1${req.url}`);
+        const url = new URL(req.url, 'http://127.0.0.1');
         if (url.pathname.endsWith("/v1/messages")) {
           await router(req, reply, {
             configService,
@@ -199,8 +199,17 @@ class Server {
     try {
       this.app._server = this;
 
+      // Ensure services are initialized before proceeding
+      await this.transformerService.initialize();
+      this.providerService = new ProviderService(
+        this.configService,
+        this.transformerService,
+        this.app.log
+      );
+      await this.tokenizerService.initialize();
+
       this.app.addHook("preHandler", (req, reply, done) => {
-        const url = new URL(`http://127.0.0.1${req.url}`);
+        const url = new URL(req.url, 'http://127.0.0.1');
         if (url.pathname.endsWith("/v1/messages") && req.body) {
           const body = req.body as any;
           req.log.info({ data: body, type: "request body" });
@@ -211,12 +220,14 @@ class Server {
         done();
       });
 
+      this.app.log.info("Registering namespace '/'...");
       await this.registerNamespace('/')
+      this.app.log.info("Namespace '/' registered.");
 
       this.app.addHook(
         "preHandler",
         async (req: FastifyRequest, reply: FastifyReply) => {
-          const url = new URL(`http://127.0.0.1${req.url}`);
+          const url = new URL(req.url, 'http://127.0.0.1');
           if (url.pathname.endsWith("/v1/messages") && req.body) {
             try {
               const body = req.body as any;
@@ -238,10 +249,13 @@ class Server {
         }
       );
 
+      const port = parseInt(this.configService.get("PORT") || "3000", 10);
+      const host = this.configService.get("HOST") || "127.0.0.1";
+      this.app.log.info(`Attempting to listen on ${host}:${port}...`);
 
       const address = await this.app.listen({
-        port: parseInt(this.configService.get("PORT") || "3000", 10),
-        host: this.configService.get("HOST") || "127.0.0.1",
+        port: port,
+        host: host,
       });
 
       this.app.log.info(`🚀 LLMs API server listening on ${address}`);

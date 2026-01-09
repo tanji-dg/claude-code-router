@@ -52,7 +52,7 @@ async function handleTransformerEndpoint(
 
   try {
     // Process request transformer chain
-    const { requestBody, config, bypass } = await processRequestTransformers(
+    const { requestBody, config, bypass, response: customResponse, isCustomResponse } = await processRequestTransformers(
       body,
       provider,
       transformer,
@@ -61,6 +61,10 @@ async function handleTransformerEndpoint(
         req,
       }
     );
+
+    if (isCustomResponse && customResponse) {
+      return formatResponse(customResponse, reply, body);
+    }
 
     // Send request to LLM provider
     const response = await sendRequestToProvider(
@@ -208,6 +212,8 @@ async function processRequestTransformers(
   let requestBody = body;
   let config: any = {};
   let bypass = false;
+  let customResponse: any = null;
+  let isCustomResponse = false;
 
   // Check if transformers should be bypassed (passthrough mode)
   bypass = shouldBypassTransformers(provider, transformer, body);
@@ -246,6 +252,15 @@ async function processRequestTransformers(
         provider,
         context
       );
+      if (transformIn.isCustomResponse) {
+        return { 
+          requestBody: transformIn.body || requestBody, 
+          config: transformIn.config || config, 
+          bypass, 
+          response: transformIn.response, 
+          isCustomResponse: true 
+        };
+      }
       if (transformIn.body) {
         requestBody = transformIn.body;
         config = { ...config, ...transformIn.config };
@@ -264,15 +279,25 @@ async function processRequestTransformers(
       ) {
         continue;
       }
-      requestBody = await modelTransformer.transformRequestIn(
+      const transformIn = await modelTransformer.transformRequestIn(
         requestBody,
         provider,
         context
       );
+      if (transformIn.isCustomResponse) {
+        return { 
+          requestBody: transformIn.body || requestBody, 
+          config: transformIn.config || config, 
+          bypass, 
+          response: transformIn.response, 
+          isCustomResponse: true 
+        };
+      }
+      requestBody = transformIn;
     }
   }
 
-  return { requestBody, config, bypass };
+  return { requestBody, config, bypass, response: customResponse, isCustomResponse };
 }
 
 /**
@@ -477,14 +502,28 @@ export const registerApiRoutes = async (
   const transformersWithEndpoint =
     fastify.transformerService.getTransformersWithEndpoint();
 
-  for (const { transformer } of transformersWithEndpoint) {
+  const registeredPaths = new Set<string>();
+
+  for (const { name, transformer } of transformersWithEndpoint as any) {
     if (transformer.endPoint) {
+      const baseRoute = transformer.endPoint.startsWith("/")
+        ? transformer.endPoint
+        : `/${transformer.endPoint}`;
+
+      if (registeredPaths.has(baseRoute)) {
+        fastify.log.warn(
+          `Skipping duplicate route registration: ${baseRoute} (from ${name})`
+        );
+        continue;
+      }
+
       fastify.post(
-        transformer.endPoint,
+        baseRoute,
         async (req: FastifyRequest, reply: FastifyReply) => {
           return handleTransformerEndpoint(req, reply, fastify, transformer);
         }
       );
+      registeredPaths.add(baseRoute);
     }
   }
 

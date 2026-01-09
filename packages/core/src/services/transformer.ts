@@ -123,32 +123,57 @@ export class TransformerService {
 
   private async registerDefaultTransformersInternal(): Promise<void> {
     try {
-      Object.values(Transformers).forEach(
-        (TransformerStatic: any) => {
-          if (
-            "TransformerName" in TransformerStatic &&
-            typeof TransformerStatic.TransformerName === "string"
-          ) {
-            this.registerTransformer(
-              TransformerStatic.TransformerName,
-              TransformerStatic
-            );
-          } else {
-            const transformerInstance = new TransformerStatic();
-            // Set logger for transformer instance
-            if (
-              transformerInstance &&
-              typeof transformerInstance === "object"
-            ) {
-              (transformerInstance as any).logger = this.logger;
-            }
-            this.registerTransformer(
-              transformerInstance.name!,
-              transformerInstance
-            );
-          }
+      const transformersToRegister =
+        (Transformers as any).default || Transformers;
+
+      if (!transformersToRegister) {
+        this.logger.error("Transformers object is empty or undefined");
+        return;
+      }
+
+      for (const [key, TransformerStatic] of Object.entries(
+        transformersToRegister
+      )) {
+        if (!TransformerStatic) {
+          continue;
         }
-      );
+
+        if (typeof TransformerStatic === "function") {
+          const name = (TransformerStatic as any).TransformerName || key;
+          try {
+            // Safely check for endpoint by instantiating
+            const instance = new (TransformerStatic as any)();
+            if (instance && instance.endPoint) {
+              if (typeof instance === "object") {
+                (instance as any).logger = this.logger;
+              }
+              this.transformers.set(name, instance);
+              this.logger.info(
+                `register transformer: ${name} (endpoint: ${instance.endPoint})`
+              );
+              continue;
+            }
+          } catch (e) {
+            // Failed to instantiate without options, keep as class
+          }
+          this.transformers.set(name, TransformerStatic as any);
+          this.logger.info(`register transformer: ${name}`);
+        } else if (typeof TransformerStatic === "object") {
+          const instance = TransformerStatic as any;
+          const name = instance.name || key;
+          if (instance && typeof instance === "object") {
+            instance.logger = this.logger;
+          }
+          this.transformers.set(name, instance);
+          this.logger.info(
+            `register transformer: ${name}${
+              instance.endPoint
+                ? ` (endpoint: ${instance.endPoint})`
+                : " (no endpoint)"
+            }`
+          );
+        }
+      }
     } catch (error) {
       this.logger.error({ error }, "transformer regist error:");
     }

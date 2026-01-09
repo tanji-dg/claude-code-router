@@ -34,9 +34,16 @@
   "license": "MIT",
   "dependencies": {
     "@anthropic-ai/sdk": "^0.54.0",
+    "@aws-sdk/client-bedrock-runtime": "^3.965.0",
+    "@aws-sdk/credential-providers": "^3.965.0",
+    "@aws-sdk/signature-v4": "^3.374.0",
+    "@aws-sdk/types": "^3.965.0",
+    "@aws-sdk/util-utf8-node": "^3.259.0",
     "@fastify/cors": "^11.0.1",
     "@google/genai": "^1.7.0",
     "@huggingface/tokenizers": "^0.0.6",
+    "@smithy/protocol-http": "^5.3.7",
+    "@smithy/signature-v4": "^5.3.7",
     "dotenv": "^16.5.0",
     "fastify": "^5.4.0",
     "fastify-plugin": "^5.1.0",
@@ -51,9 +58,10 @@
   },
   "devDependencies": {
     "@CCR/shared": "workspace:*",
-    "@types/node": "^24.0.15",
+    "@types/node": "^24.7.0",
     "esbuild": "^0.25.1",
     "tsx": "^4.20.3",
-    "typescript": "^5.8.2"
+    "typescript": "^5.8.2",
+    "vitest": "^4.0.16"
   }
 }

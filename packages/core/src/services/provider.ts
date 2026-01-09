@@ -47,13 +47,24 @@ export class ProviderService {
                   if (Array.isArray(transformer) && typeof transformer[0] === 'string') {
                     const Constructor = this.transformerService.getTransformer(transformer[0]);
                     if (Constructor) {
-                      return new (Constructor as TransformerConstructor)(transformer[1]);
+                      const instance = new (Constructor as TransformerConstructor)(transformer[1]);
+                      if (instance && typeof instance === 'object') {
+                        (instance as any).logger = this.logger;
+                      }
+                      return instance;
                     }
                   }
                   if (typeof transformer === 'string') {
                     const transformerInstance = this.transformerService.getTransformer(transformer);
                     if (typeof transformerInstance === 'function') {
-                      return new transformerInstance();
+                      const instance = new transformerInstance();
+                      if (instance && typeof instance === 'object') {
+                        (instance as any).logger = this.logger;
+                      }
+                      return instance;
+                    }
+                    if (transformerInstance && typeof transformerInstance === 'object') {
+                      (transformerInstance as any).logger = this.logger;
                     }
                     return transformerInstance;
                   }
@@ -66,13 +77,24 @@ export class ProviderService {
                     if (Array.isArray(transformer) && typeof transformer[0] === 'string') {
                       const Constructor = this.transformerService.getTransformer(transformer[0]);
                       if (Constructor) {
-                        return new (Constructor as TransformerConstructor)(transformer[1]);
+                        const instance = new (Constructor as TransformerConstructor)(transformer[1]);
+                        if (instance && typeof instance === 'object') {
+                          (instance as any).logger = this.logger;
+                        }
+                        return instance;
                       }
                     }
                     if (typeof transformer === 'string') {
                       const transformerInstance = this.transformerService.getTransformer(transformer);
                       if (typeof transformerInstance === 'function') {
-                        return new transformerInstance();
+                        const instance = new transformerInstance();
+                        if (instance && typeof instance === 'object') {
+                          (instance as any).logger = this.logger;
+                        }
+                        return instance;
+                      }
+                      if (transformerInstance && typeof transformerInstance === 'object') {
+                        (transformerInstance as any).logger = this.logger;
                       }
                       return transformerInstance;
                     }

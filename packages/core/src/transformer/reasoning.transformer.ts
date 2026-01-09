@@ -4,6 +4,7 @@ import { Transformer, TransformerOptions } from "../types/transformer";
 export class ReasoningTransformer implements Transformer {
   static TransformerName = "reasoning";
   enable: any;
+  logger?: any;
 
   constructor(private readonly options?: TransformerOptions) {
     this.enable = this.options?.enable ?? true;
@@ -93,7 +94,7 @@ export class ReasoningTransformer implements Transformer {
             if (line.startsWith("data: ") && line.trim() !== "data: [DONE]") {
               try {
                 const data = JSON.parse(line.slice(6));
-                console.log(JSON.stringify(data))
+                this.logger?.debug({ data }, "Parsed reasoning data");
 
                 // Extract reasoning_content from delta
                 if (data.choices?.[0]?.delta?.reasoning_content) {
@@ -214,20 +215,20 @@ export class ReasoningTransformer implements Transformer {
                     setReasoningComplete: (val) => (isReasoningComplete = val),
                   });
                 } catch (error) {
-                  console.error("Error processing line:", line, error);
+                  this.logger?.error({ line, error }, "Error processing line");
                   // Pass through original line if parsing fails
                   controller.enqueue(encoder.encode(line + "\n"));
                 }
               }
             }
           } catch (error) {
-            console.error("Stream error:", error);
+            this.logger?.error({ error }, "Stream error");
             controller.error(error);
           } finally {
             try {
               reader.releaseLock();
             } catch (e) {
-              console.error("Error releasing reader lock:", e);
+              this.logger?.error({ error: e }, "Error releasing reader lock");
             }
             controller.close();
           }

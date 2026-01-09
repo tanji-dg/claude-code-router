@@ -19,12 +19,15 @@ export interface AppConfig {
 export class ConfigService {
   private config: AppConfig = {};
   private options: ConfigOptions;
+  private logger?: any;
 
   constructor(
     options: ConfigOptions = {
       jsonPath: "./config.json",
-    }
+    },
+    logger?: any
   ) {
+    this.logger = logger;
     this.options = {
       envPath: options.envPath || ".env",
       jsonPath: options.jsonPath,
@@ -74,12 +77,12 @@ export class ConfigService {
         const jsonContent = readFileSync(jsonPath, "utf-8");
         const jsonConfig = JSON5.parse(jsonContent);
         this.config = { ...this.config, ...jsonConfig };
-        console.log(`Loaded JSON config from: ${jsonPath}`);
+        this.logger?.info(`Loaded JSON config from: ${jsonPath}`);
       } catch (error) {
-        console.warn(`Failed to load JSON config from ${jsonPath}:`, error);
+        this.logger?.warn({ error, jsonPath }, `Failed to load JSON config`);
       }
     } else {
-      console.warn(`JSON config file not found: ${jsonPath}`);
+      this.logger?.warn(`JSON config file not found: ${jsonPath}`);
     }
   }
 
@@ -98,7 +101,7 @@ export class ConfigService {
           };
         }
       } catch (error) {
-        console.warn(`Failed to load .env config from ${envPath}:`, error);
+        this.logger?.warn({ error, envPath }, `Failed to load .env config`);
       }
     }
   }
