@@ -494,6 +494,8 @@ export class BedrockTransformer implements Transformer {
         let fullResponseText = "";
         let isThinking = false;
         let textBuffer = "";
+        const isKimi = model.includes("kimi") || model.includes("moonshot");
+        let currentToolUseId: string | null = null;
 
         try {
           for await (const chunk of bedrockStream) {
@@ -525,11 +527,14 @@ export class BedrockTransformer implements Transformer {
                   content_block: { type: "thinking", thinking: "" },
                 });
               } else {
+                // If it's Kimi, we'll start with thinking unless told otherwise
+                const blockType = isKimi ? "thinking" : "text";
                 enqueue("content_block_start", {
                   type: "content_block_start",
                   index: index,
-                  content_block: { type: "text", text: "" },
+                  content_block: { type: blockType, [blockType]: "" },
                 });
+                if (isKimi) isThinking = true;
               }
             }
 
@@ -547,11 +552,13 @@ export class BedrockTransformer implements Transformer {
                     content_block: { type: "thinking", thinking: "" },
                   });
                 } else {
+                  const blockType = isKimi ? "thinking" : "text";
                   enqueue("content_block_start", {
                     type: "content_block_start",
                     index: index,
-                    content_block: { type: "text", text: "" },
+                    content_block: { type: blockType, [blockType]: "" },
                   });
+                  if (isKimi) isThinking = true;
                 }
                 hasStartedAnyContentBlock = true;
               }
@@ -570,81 +577,232 @@ export class BedrockTransformer implements Transformer {
                 fullResponseText += delta.text;
                 textBuffer += delta.text;
 
-                // Handle <think> tags for models like DeepSeek V3 that put thinking in text
-                while (textBuffer.length > 0) {
-                  if (!isThinking) {
-                    const thinkStartIdx = textBuffer.indexOf("<think>");
-                    if (thinkStartIdx !== -1) {
-                      // Text before <think>
-                      const beforeThink = textBuffer.substring(0, thinkStartIdx);
-                      if (beforeThink) {
-                        enqueue("content_block_delta", {
-                          type: "content_block_delta",
-                          index: index,
-                          delta: { type: "text_delta", text: beforeThink },
-                        });
-                      }
-                      isThinking = true;
-                      textBuffer = textBuffer.substring(thinkStartIdx + 7);
-                    } else {
-                      // No <think> tag found yet, but check if we have a partial tag at the end
-                      const partialTagMatch = textBuffer.match(/<t?h?i?n?k?$/);
-                      if (partialTagMatch && partialTagMatch.index !== undefined) {
-                        const safeText = textBuffer.substring(0, partialTagMatch.index);
-                        if (safeText) {
+                if (isKimi) {
+                  // Kimi k2 special tag parsing
+                  const toolSectionBeginTag = "<|tool_calls_section_begin|>";
+                  const toolSectionEndTag = "<|tool_calls_section_end|>";
+                  const toolCallBeginTag = "<|tool_call_begin|>";
+                  const toolCallArgBeginTag = "<|tool_call_argument_begin|>";
+                  const toolCallEndTag = "<|tool_call_end|>";
+
+                  while (textBuffer.length > 0) {
+                    if (isThinking) {
+                      // Look for tool section or tool call start
+                      const sectionStartIdx = textBuffer.indexOf(toolSectionBeginTag);
+                      const callStartIdx = textBuffer.indexOf(toolCallBeginTag);
+                      
+                      const startIdx = (sectionStartIdx !== -1 && callStartIdx !== -1) 
+                        ? Math.min(sectionStartIdx, callStartIdx) 
+                        : (sectionStartIdx !== -1 ? sectionStartIdx : callStartIdx);
+
+                      if (startIdx !== -1) {
+                        // Thinking ends here
+                        const thinkingContent = textBuffer.substring(0, startIdx);
+                        if (thinkingContent) {
                           enqueue("content_block_delta", {
                             type: "content_block_delta",
                             index: index,
-                            delta: { type: "text_delta", text: safeText },
+                            delta: { type: "thinking_delta", thinking: thinkingContent },
                           });
                         }
-                        textBuffer = textBuffer.substring(partialTagMatch.index);
-                        break; // Stop while loop
+                        
+                        // Close thinking block
+                        enqueue("content_block_stop", { type: "content_block_stop", index });
+                        currentContentIndex++;
+                        isThinking = false;
+                        
+                        // Remove thinking part and the tag that triggered the transition
+                        if (sectionStartIdx !== -1 && startIdx === sectionStartIdx) {
+                          textBuffer = textBuffer.substring(sectionStartIdx + toolSectionBeginTag.length);
+                        } else {
+                          // Don't remove toolCallBeginTag yet, let the tool-use logic handle it
+                          textBuffer = textBuffer.substring(callStartIdx);
+                        }
                       } else {
-                        enqueue("content_block_delta", {
-                          type: "content_block_delta",
-                          index: index,
-                          delta: { type: "text_delta", text: textBuffer },
-                        });
-                        textBuffer = "";
+                        // Still thinking, but check for partial tags
+                        const partialMatch = textBuffer.match(/<\|?t?o?o?l?_?c?a?l?l?s?_?s?e?c?t?i?o?n?_?b?e?g?i?n?\|?$/) || 
+                                           textBuffer.match(/<\|?t?o?o?l?_?c?a?l?l?_?b?e?g?i?n?\|?$/);
+                        
+                        if (partialMatch && partialMatch.index !== undefined) {
+                          const safeThinking = textBuffer.substring(0, partialMatch.index);
+                          if (safeThinking) {
+                            enqueue("content_block_delta", {
+                              type: "content_block_delta",
+                              index: index,
+                              delta: { type: "thinking_delta", thinking: safeThinking },
+                            });
+                          }
+                          textBuffer = textBuffer.substring(partialMatch.index);
+                          break;
+                        } else {
+                          enqueue("content_block_delta", {
+                            type: "content_block_delta",
+                            index: index,
+                            delta: { type: "thinking_delta", thinking: textBuffer },
+                          });
+                          textBuffer = "";
+                        }
+                      }
+                    } else {
+                      // In tool-use mode or waiting for next block
+                      const callStartIdx = textBuffer.indexOf(toolCallBeginTag);
+                      const sectionEndIdx = textBuffer.indexOf(toolSectionEndTag);
+
+                      if (callStartIdx !== -1) {
+                        // Start of a specific tool call
+                        const argStartIdx = textBuffer.indexOf(toolCallArgBeginTag, callStartIdx);
+                        const callEndIdx = textBuffer.indexOf(toolCallEndTag, callStartIdx);
+
+                        if (argStartIdx !== -1 && callEndIdx !== -1) {
+                          // Complete tool call found
+                          const rawName = textBuffer.substring(callStartIdx + toolCallBeginTag.length, argStartIdx).trim();
+                          const rawArgs = textBuffer.substring(argStartIdx + toolCallArgBeginTag.length, callEndIdx).trim();
+                          
+                          // Parse name (e.g. functions.get_weather:0)
+                          let functionName = rawName;
+                          const nameMatch = rawName.match(/(?:functions\.)?(\w+)(?::(\d+))?/);
+                          if (nameMatch) {
+                            functionName = nameMatch[1];
+                          }
+
+                          const toolUseId = `tc_bedrock_${uuidv4().substring(0, 8)}`;
+                          
+                          enqueue("content_block_start", {
+                            type: "content_block_start",
+                            index: currentContentIndex,
+                            content_block: {
+                              type: "tool_use",
+                              id: toolUseId,
+                              name: functionName,
+                              input: {},
+                            },
+                          });
+
+                          enqueue("content_block_delta", {
+                            type: "content_block_delta",
+                            index: currentContentIndex,
+                            delta: { type: "input_json_delta", partial_json: rawArgs },
+                          });
+
+                          enqueue("content_block_stop", { type: "content_block_stop", index: currentContentIndex });
+                          currentContentIndex++;
+                          
+                          textBuffer = textBuffer.substring(callEndIdx + toolCallEndTag.length);
+                        } else {
+                          // Incomplete tool call, wait for more data
+                          break;
+                        }
+                      } else if (sectionEndIdx !== -1) {
+                        // End of tool section
+                        textBuffer = textBuffer.substring(sectionEndIdx + toolSectionEndTag.length);
+                        // Optionally resume thinking or start text mode if there's more
+                        if (textBuffer.trim()) {
+                          isThinking = false; // Transition to normal text if anything remains
+                          enqueue("content_block_start", {
+                            type: "content_block_start",
+                            index: currentContentIndex,
+                            content_block: { type: "text", text: "" },
+                          });
+                          // Recursion via loop
+                        }
+                      } else {
+                        // No tags found, and not in thinking mode. 
+                        // If there is text, it might be the final response or more thinking.
+                        if (textBuffer.trim()) {
+                          enqueue("content_block_start", {
+                            type: "content_block_start",
+                            index: currentContentIndex,
+                            content_block: { type: "text", text: "" },
+                          });
+                          enqueue("content_block_delta", {
+                            type: "content_block_delta",
+                            index: currentContentIndex,
+                            delta: { type: "text_delta", text: textBuffer },
+                          });
+                          textBuffer = "";
+                        } else {
+                          break;
+                        }
                       }
                     }
-                  } else {
-                    const thinkEndIdx = textBuffer.indexOf("</think>");
-                    if (thinkEndIdx !== -1) {
-                      // Thinking content until </think>
-                      const thinkingContent = textBuffer.substring(0, thinkEndIdx);
-                      if (thinkingContent) {
-                        enqueue("content_block_delta", {
-                          type: "content_block_delta",
-                          index: index,
-                          delta: { type: "thinking_delta", thinking: thinkingContent },
-                        });
-                      }
-                      isThinking = false;
-                      textBuffer = textBuffer.substring(thinkEndIdx + 8);
-                    } else {
-                      // No </think> tag found yet, but check if we have a partial tag at the end
-                      // which could be the start of </think>
-                      const partialTagMatch = textBuffer.match(/<(\/t?h?i?n?k?)?$/);
-                      if (partialTagMatch && partialTagMatch.index !== undefined) {
-                        const safeThinking = textBuffer.substring(0, partialTagMatch.index);
-                        if (safeThinking) {
+                  }
+                } else {
+                  // DeepSeek / Normal text with <think> tags logic (existing)
+                  while (textBuffer.length > 0) {
+                    if (!isThinking) {
+                      const thinkStartIdx = textBuffer.indexOf("<think>");
+                      if (thinkStartIdx !== -1) {
+                        // Text before <think>
+                        const beforeThink = textBuffer.substring(0, thinkStartIdx);
+                        if (beforeThink) {
                           enqueue("content_block_delta", {
                             type: "content_block_delta",
                             index: index,
-                            delta: { type: "thinking_delta", thinking: safeThinking },
+                            delta: { type: "text_delta", text: beforeThink },
                           });
                         }
-                        textBuffer = textBuffer.substring(partialTagMatch.index);
-                        break; // Stop while loop
+                        isThinking = true;
+                        textBuffer = textBuffer.substring(thinkStartIdx + 7);
                       } else {
-                        enqueue("content_block_delta", {
-                          type: "content_block_delta",
-                          index: index,
-                          delta: { type: "thinking_delta", thinking: textBuffer },
-                        });
-                        textBuffer = "";
+                        // No <think> tag found yet, but check if we have a partial tag at the end
+                        const partialTagMatch = textBuffer.match(/<t?h?i?n?k?$/);
+                        if (partialTagMatch && partialTagMatch.index !== undefined) {
+                          const safeText = textBuffer.substring(0, partialTagMatch.index);
+                          if (safeText) {
+                            enqueue("content_block_delta", {
+                              type: "content_block_delta",
+                              index: index,
+                              delta: { type: "text_delta", text: safeText },
+                            });
+                          }
+                          textBuffer = textBuffer.substring(partialTagMatch.index);
+                          break; // Stop while loop
+                        } else {
+                          enqueue("content_block_delta", {
+                            type: "content_block_delta",
+                            index: index,
+                            delta: { type: "text_delta", text: textBuffer },
+                          });
+                          textBuffer = "";
+                        }
+                      }
+                    } else {
+                      const thinkEndIdx = textBuffer.indexOf("</think>");
+                      if (thinkEndIdx !== -1) {
+                        // Thinking content until </think>
+                        const thinkingContent = textBuffer.substring(0, thinkEndIdx);
+                        if (thinkingContent) {
+                          enqueue("content_block_delta", {
+                            type: "content_block_delta",
+                            index: index,
+                            delta: { type: "thinking_delta", thinking: thinkingContent },
+                          });
+                        }
+                        isThinking = false;
+                        textBuffer = textBuffer.substring(thinkEndIdx + 8);
+                      } else {
+                        // No </think> tag found yet, but check if we have a partial tag at the end
+                        // which could be the start of </think>
+                        const partialTagMatch = textBuffer.match(/<(\/t?h?i?n?k?)?$/);
+                        if (partialTagMatch && partialTagMatch.index !== undefined) {
+                          const safeThinking = textBuffer.substring(0, partialTagMatch.index);
+                          if (safeThinking) {
+                            enqueue("content_block_delta", {
+                              type: "content_block_delta",
+                              index: index,
+                              delta: { type: "thinking_delta", thinking: safeThinking },
+                            });
+                          }
+                          textBuffer = textBuffer.substring(partialTagMatch.index);
+                          break; // Stop while loop
+                        } else {
+                          enqueue("content_block_delta", {
+                            type: "content_block_delta",
+                            index: index,
+                            delta: { type: "thinking_delta", thinking: textBuffer },
+                          });
+                          textBuffer = "";
+                        }
                       }
                     }
                   }
@@ -729,6 +887,7 @@ export class BedrockTransformer implements Transformer {
   private convertBedrockResponseToAnthropic(response: any, model: string): any {
     const content: any[] = [];
     const bedrockContent = response.output?.message?.content || [];
+    const isKimi = model.includes("kimi") || model.includes("moonshot");
 
     bedrockContent.forEach((block: any) => {
       if (block.reasoningContent?.reasoningText?.text) {
@@ -741,34 +900,97 @@ export class BedrockTransformer implements Transformer {
 
       if (block.text) {
         let text = block.text;
-        let currentIsThinking = false;
 
-        while (text.length > 0) {
-          if (!currentIsThinking) {
-            const thinkStartIdx = text.indexOf("<think>");
-            if (thinkStartIdx !== -1) {
-              const beforeThink = text.substring(0, thinkStartIdx);
-              if (beforeThink.trim()) {
-                content.push({ type: "text", text: beforeThink });
+        if (isKimi) {
+          // Kimi k2 special tag parsing for non-streaming
+          const toolCallBeginTag = "<|tool_call_begin|>";
+          const toolCallArgBeginTag = "<|tool_call_argument_begin|>";
+          const toolCallEndTag = "<|tool_call_end|>";
+
+          let currentPos = 0;
+          while (currentPos < text.length) {
+            const callStartIdx = text.indexOf(toolCallBeginTag, currentPos);
+            
+            if (callStartIdx !== -1) {
+              // Extract text/thinking before tool call
+              const beforeText = text.substring(currentPos, callStartIdx)
+                .replace(/<\|tool_calls_section_begin\|>/g, "")
+                .trim();
+              
+              if (beforeText) {
+                // In non-streaming, we can't easily know if it's thinking or text without context,
+                // but typically the first block is thinking for Kimi Thinking models.
+                content.push({ type: content.length === 0 ? "thinking" : "text", [content.length === 0 ? "thinking" : "text"]: beforeText });
               }
-              currentIsThinking = true;
-              text = text.substring(thinkStartIdx + 7);
+
+              const argStartIdx = text.indexOf(toolCallArgBeginTag, callStartIdx);
+              const callEndIdx = text.indexOf(toolCallEndTag, callStartIdx);
+
+              if (argStartIdx !== -1 && callEndIdx !== -1) {
+                const rawName = text.substring(callStartIdx + toolCallBeginTag.length, argStartIdx).trim();
+                const rawArgs = text.substring(argStartIdx + toolCallArgBeginTag.length, callEndIdx).trim();
+                
+                let functionName = rawName;
+                const nameMatch = rawName.match(/(?:functions\.)?(\w+)(?::(\d+))?/);
+                if (nameMatch) {
+                  functionName = nameMatch[1];
+                }
+
+                content.push({
+                  type: "tool_use",
+                  id: `tc_bedrock_${uuidv4().substring(0, 8)}`,
+                  name: functionName,
+                  input: JSON.parse(rawArgs),
+                });
+
+                currentPos = callEndIdx + toolCallEndTag.length;
+              } else {
+                // Fallback for malformed tags
+                content.push({ type: "text", text: text.substring(callStartIdx) });
+                break;
+              }
             } else {
-              content.push({ type: "text", text: text });
+              // No more tool calls
+              const remainingText = text.substring(currentPos)
+                .replace(/<\|tool_calls_section_begin\|>/g, "")
+                .replace(/<\|tool_calls_section_end\|>/g, "")
+                .trim();
+              if (remainingText) {
+                content.push({ type: "text", text: remainingText });
+              }
               break;
             }
-          } else {
-            const thinkEndIdx = text.indexOf("</think>");
-            if (thinkEndIdx !== -1) {
-              const thinkingContent = text.substring(0, thinkEndIdx);
-              if (thinkingContent.trim()) {
-                content.push({ type: "thinking", thinking: thinkingContent });
+          }
+        } else {
+          // DeepSeek / Normal text with <think> tags logic
+          let currentIsThinking = false;
+          while (text.length > 0) {
+            if (!currentIsThinking) {
+              const thinkStartIdx = text.indexOf("<think>");
+              if (thinkStartIdx !== -1) {
+                const beforeThink = text.substring(0, thinkStartIdx);
+                if (beforeThink.trim()) {
+                  content.push({ type: "text", text: beforeThink });
+                }
+                currentIsThinking = true;
+                text = text.substring(thinkStartIdx + 7);
+              } else {
+                content.push({ type: "text", text: text });
+                break;
               }
-              currentIsThinking = false;
-              text = text.substring(thinkEndIdx + 8);
             } else {
-              content.push({ type: "thinking", thinking: text });
-              break;
+              const thinkEndIdx = text.indexOf("</think>");
+              if (thinkEndIdx !== -1) {
+                const thinkingContent = text.substring(0, thinkEndIdx);
+                if (thinkingContent.trim()) {
+                  content.push({ type: "thinking", thinking: thinkingContent });
+                }
+                currentIsThinking = false;
+                text = text.substring(thinkEndIdx + 8);
+              } else {
+                content.push({ type: "thinking", thinking: text });
+                break;
+              }
             }
           }
         }

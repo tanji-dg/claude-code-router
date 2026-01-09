@@ -255,6 +255,48 @@ describe('BedrockTransformer', () => {
     expect(events).toContain('\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Here is the answer\"}');
   });
 
+  it('should parse Kimi k2 special tags and reasoning in streaming response', async () => {
+    const request: UnifiedChatRequest = {
+      model: 'moonshot.kimi-k2-thinking',
+      messages: [{ role: 'user', content: 'Use Kimi tool' }],
+      stream: true
+    };
+
+    const provider = { name: 'bedrock', baseUrl: '', apiKey: 'any', models: [] };
+
+    // Mock stream with Kimi tags and leading reasoning
+    const mockBedrockStream = (async function* () {
+      yield { contentBlockStart: { start: { text: "" }, index: 0 } };
+      yield { contentBlockDelta: { delta: { text: "Thought process... <|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0" }, index: 0 } };
+      yield { contentBlockDelta: { delta: { text: "<|tool_call_argument_begin|>{\"location\": \"Beijing\"}<|tool_call_end|><|tool_calls_section_end|>" }, index: 0 } };
+      yield { messageStop: { stopReason: "end_turn" } };
+    })();
+
+    mockSend.mockResolvedValueOnce({
+      stream: mockBedrockStream
+    });
+
+    const result = await transformer.transformRequestIn(request, provider, {});
+    const response = result.response as Response;
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    
+    let events = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      events += decoder.decode(value);
+    }
+
+    // Should yield leading reasoning as thinking_delta
+    expect(events).toContain('\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Thought process... \"}');
+    
+    // Should yield tool_use content block
+    expect(events).toContain('\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tc_bedrock_');
+    expect(events).toContain('\"name\":\"get_weather\"');
+    expect(events).toContain('\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"location\\\": \\\"Beijing\\\"}\"}');
+  });
+
   it('should detect and block loops', async () => {
     const request: any = {
       model: 'anthropic.claude-3-5-sonnet-20240620-v1:0',

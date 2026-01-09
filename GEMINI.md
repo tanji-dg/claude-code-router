@@ -79,6 +79,9 @@ ccr code
   - `longContext`: 長文コンテキスト処理
   - `webSearch`: Web検索タスク
   - `image`: 画像解析タスク
+- **サポートされている主要な推論モデル (AWS Bedrock)**:
+  - `DeepSeek V3 / R1`: `<think>` タグの自動パースと `reasoningContent` に対応。
+  - `Moonshot AI Kimi k2 Thinking`: 特殊なツール呼び出しタグ (`<|tool_call_begin|>`) と思考プロセスの抽出に対応。
 - **トランスフォーマー**: プロバイダー間のAPI差異（メッセージ構造、ツール定義等）を吸収するためのプラグイン機構。
 - **エージェント**: 特定の機能を拡張するためのモジュール（例：画像処理用エージェント）。
 
