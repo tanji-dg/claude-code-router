@@ -193,7 +193,7 @@ const getUseModel = async (
   }
   // if exits thinking, use the think model
   if (req.body.thinking && Router?.think) {
-    req.log.info(`Using think model for ${req.body.thinking}`);
+    req.log.info(`Using think model for ${JSON.stringify(req.body.thinking)}`);
     return { model: Router.think, scenarioType: 'think' };
   }
   return { model: Router?.default, scenarioType: 'default' };

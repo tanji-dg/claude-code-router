@@ -487,6 +487,7 @@ export class BedrockTransformer implements Transformer {
         });
 
         let currentContentIndex = 0;
+        let indexOffset = 0; // Track how many extra blocks we've added via tag parsing
         let totalInputTokens = 0;
         let totalOutputTokens = 0;
         let finalStopReason = "end_turn";
@@ -495,7 +496,6 @@ export class BedrockTransformer implements Transformer {
         let isThinking = false;
         let textBuffer = "";
         const isKimi = model.includes("kimi") || model.includes("moonshot");
-        let currentToolUseId: string | null = null;
 
         try {
           for await (const chunk of bedrockStream) {
@@ -506,7 +506,16 @@ export class BedrockTransformer implements Transformer {
             // 2. Handle Content Block Start
             if (chunk.contentBlockStart) {
               const start = chunk.contentBlockStart.start;
-              const index = chunk.contentBlockStart.index ?? currentContentIndex;
+              
+              // For Kimi, we ignore native toolUse blocks to avoid duplication with tag-based parsing
+              if (isKimi && start.toolUse) {
+                if (logger) logger.trace("Kimi: Ignoring native toolUse start to avoid duplicates");
+                continue;
+              }
+
+              // Apply offset to ensure sequential indexing for the client
+              const index = (chunk.contentBlockStart.index ?? currentContentIndex) + indexOffset;
+              currentContentIndex = index;
               hasStartedAnyContentBlock = true;
 
               if (start.toolUse) {
@@ -527,8 +536,8 @@ export class BedrockTransformer implements Transformer {
                   content_block: { type: "thinking", thinking: "" },
                 });
               } else {
-                // If it's Kimi, we'll start with thinking unless told otherwise
-                const blockType = isKimi ? "thinking" : "text";
+                // For Kimi, we use 'text'
+                const blockType = "text";
                 enqueue("content_block_start", {
                   type: "content_block_start",
                   index: index,
@@ -541,7 +550,14 @@ export class BedrockTransformer implements Transformer {
             // 3. Handle Content Block Delta
             if (chunk.contentBlockDelta) {
               const delta = chunk.contentBlockDelta.delta;
-              const index = chunk.contentBlockDelta.index ?? currentContentIndex;
+
+              // For Kimi, ignore native toolUse deltas
+              if (isKimi && delta.toolUse) {
+                continue;
+              }
+
+              const index = (chunk.contentBlockDelta.index ?? currentContentIndex) + indexOffset;
+              currentContentIndex = index;
 
               // Force start a content block if a delta arrives without a start event
               if (!hasStartedAnyContentBlock) {
@@ -552,7 +568,7 @@ export class BedrockTransformer implements Transformer {
                     content_block: { type: "thinking", thinking: "" },
                   });
                 } else {
-                  const blockType = isKimi ? "thinking" : "text";
+                  const blockType = "text";
                   enqueue("content_block_start", {
                     type: "content_block_start",
                     index: index,
@@ -587,7 +603,6 @@ export class BedrockTransformer implements Transformer {
 
                   while (textBuffer.length > 0) {
                     if (isThinking) {
-                      // Look for tool section or tool call start
                       const sectionStartIdx = textBuffer.indexOf(toolSectionBeginTag);
                       const callStartIdx = textBuffer.indexOf(toolCallBeginTag);
                       
@@ -596,40 +611,37 @@ export class BedrockTransformer implements Transformer {
                         : (sectionStartIdx !== -1 ? sectionStartIdx : callStartIdx);
 
                       if (startIdx !== -1) {
-                        // Thinking ends here
-                        const thinkingContent = textBuffer.substring(0, startIdx);
-                        if (thinkingContent) {
+                        const textContent = textBuffer.substring(0, startIdx);
+                        if (textContent) {
                           enqueue("content_block_delta", {
                             type: "content_block_delta",
-                            index: index,
-                            delta: { type: "thinking_delta", thinking: thinkingContent },
+                            index: currentContentIndex,
+                            delta: { type: "text_delta", text: textContent },
                           });
                         }
                         
-                        // Close thinking block
-                        enqueue("content_block_stop", { type: "content_block_stop", index });
+                        // Close current text block
+                        enqueue("content_block_stop", { type: "content_block_stop", index: currentContentIndex });
                         currentContentIndex++;
+                        indexOffset++; // We've added a block, so increment offset for future Bedrock indexes
                         isThinking = false;
                         
-                        // Remove thinking part and the tag that triggered the transition
                         if (sectionStartIdx !== -1 && startIdx === sectionStartIdx) {
                           textBuffer = textBuffer.substring(sectionStartIdx + toolSectionBeginTag.length);
                         } else {
-                          // Don't remove toolCallBeginTag yet, let the tool-use logic handle it
                           textBuffer = textBuffer.substring(callStartIdx);
                         }
                       } else {
-                        // Still thinking, but check for partial tags
                         const partialMatch = textBuffer.match(/<\|?t?o?o?l?_?c?a?l?l?s?_?s?e?c?t?i?o?n?_?b?e?g?i?n?\|?$/) || 
                                            textBuffer.match(/<\|?t?o?o?l?_?c?a?l?l?_?b?e?g?i?n?\|?$/);
                         
                         if (partialMatch && partialMatch.index !== undefined) {
-                          const safeThinking = textBuffer.substring(0, partialMatch.index);
-                          if (safeThinking) {
+                          const safeText = textBuffer.substring(0, partialMatch.index);
+                          if (safeText) {
                             enqueue("content_block_delta", {
                               type: "content_block_delta",
-                              index: index,
-                              delta: { type: "thinking_delta", thinking: safeThinking },
+                              index: currentContentIndex,
+                              delta: { type: "text_delta", text: safeText },
                             });
                           }
                           textBuffer = textBuffer.substring(partialMatch.index);
@@ -637,83 +649,97 @@ export class BedrockTransformer implements Transformer {
                         } else {
                           enqueue("content_block_delta", {
                             type: "content_block_delta",
-                            index: index,
-                            delta: { type: "thinking_delta", thinking: textBuffer },
+                            index: currentContentIndex,
+                            delta: { type: "text_delta", text: textBuffer },
                           });
                           textBuffer = "";
                         }
                       }
                     } else {
-                      // In tool-use mode or waiting for next block
                       const callStartIdx = textBuffer.indexOf(toolCallBeginTag);
                       const sectionEndIdx = textBuffer.indexOf(toolSectionEndTag);
 
                       if (callStartIdx !== -1) {
-                        // Start of a specific tool call
                         const argStartIdx = textBuffer.indexOf(toolCallArgBeginTag, callStartIdx);
                         const callEndIdx = textBuffer.indexOf(toolCallEndTag, callStartIdx);
 
-                        if (argStartIdx !== -1 && callEndIdx !== -1) {
-                          // Complete tool call found
-                          const rawName = textBuffer.substring(callStartIdx + toolCallBeginTag.length, argStartIdx).trim();
-                          const rawArgs = textBuffer.substring(argStartIdx + toolCallArgBeginTag.length, callEndIdx).trim();
-                          
-                          // Parse name (e.g. functions.get_weather:0)
-                          let functionName = rawName;
-                          const nameMatch = rawName.match(/(?:functions\.)?(\w+)(?::(\d+))?/);
-                          if (nameMatch) {
-                            functionName = nameMatch[1];
-                          }
-
-                          const toolUseId = `tc_bedrock_${uuidv4().substring(0, 8)}`;
-                          
-                          enqueue("content_block_start", {
-                            type: "content_block_start",
-                            index: currentContentIndex,
-                            content_block: {
-                              type: "tool_use",
-                              id: toolUseId,
-                              name: functionName,
-                              input: {},
-                            },
-                          });
-
-                          enqueue("content_block_delta", {
-                            type: "content_block_delta",
-                            index: currentContentIndex,
-                            delta: { type: "input_json_delta", partial_json: rawArgs },
-                          });
-
-                          enqueue("content_block_stop", { type: "content_block_stop", index: currentContentIndex });
-                          currentContentIndex++;
-                          
-                          textBuffer = textBuffer.substring(callEndIdx + toolCallEndTag.length);
-                        } else {
-                          // Incomplete tool call, wait for more data
-                          break;
-                        }
+                                                  if (argStartIdx !== -1 && callEndIdx !== -1) {
+                                                    const rawName = textBuffer.substring(callStartIdx + toolCallBeginTag.length, argStartIdx).trim();
+                                                    const rawArgs = textBuffer.substring(argStartIdx + toolCallArgBeginTag.length, callEndIdx).trim();
+                                                    
+                                                    // Parse name (e.g. functions.Read:0 or tooluse_xxx)
+                                                    let functionName = rawName;
+                                                    // If it's a known tool name pattern
+                                                    const nameMatch = rawName.match(/(?:functions\.)?(\w+)(?::(\d+))?/);
+                                                    if (nameMatch && !rawName.startsWith('tooluse') && !rawName.startsWith('tc_')) {
+                                                      functionName = nameMatch[1];
+                                                    } else {
+                                                      // If Kimi uses our internal ID as name, try to find the real tool name
+                                                      // This is a fallback for Kimi's confusion
+                                                      if (rawName.startsWith('tooluse') || rawName.startsWith('tc_')) {
+                                                        // We'll try to guess based on arguments or just use a generic name
+                                                        if (rawArgs.includes('command')) functionName = 'Bash';
+                                                        else if (rawArgs.includes('file')) functionName = 'Read';
+                                                        else if (rawArgs.includes('pattern')) functionName = 'Glob';
+                                                      }
+                                                    }
+                        
+                                                    // Normalize arguments (Kimi often uses 'file' instead of 'file_path')
+                                                    let parsedArgs = {};
+                                                    try {
+                                                      parsedArgs = JSON.parse(rawArgs);
+                                                      if (functionName === 'Read' && parsedArgs['file'] && !parsedArgs['file_path']) {
+                                                        parsedArgs['file_path'] = parsedArgs['file'];
+                                                        delete parsedArgs['file'];
+                                                      }
+                                                    } catch (e) {
+                                                      // If partial JSON, we'll send it as is and let client handle it
+                                                    }
+                        
+                                                    const toolUseId = `tc_bedrock_${uuidv4().substring(0, 8)}`;
+                                                    
+                                                    enqueue("content_block_start", {
+                                                      type: "content_block_start",
+                                                      index: currentContentIndex,
+                                                      content_block: {
+                                                        type: "tool_use",
+                                                        id: toolUseId,
+                                                        name: functionName,
+                                                        input: {},
+                                                      },
+                                                    });
+                        
+                                                    enqueue("content_block_delta", {
+                                                      type: "content_block_delta",
+                                                      index: currentContentIndex,
+                                                      delta: { type: "input_json_delta", partial_json: JSON.stringify(parsedArgs) },
+                                                    });
+                        
+                                                    enqueue("content_block_stop", { type: "content_block_stop", index: currentContentIndex });
+                                                    currentContentIndex++;
+                                                    indexOffset++;
+                                                    
+                                                    textBuffer = textBuffer.substring(callEndIdx + toolCallEndTag.length);
+                                                  } else {
+                                                    break;
+                                                  }
                       } else if (sectionEndIdx !== -1) {
-                        // End of tool section
                         textBuffer = textBuffer.substring(sectionEndIdx + toolSectionEndTag.length);
-                        // Optionally resume thinking or start text mode if there's more
-                        if (textBuffer.trim()) {
-                          isThinking = false; // Transition to normal text if anything remains
-                          enqueue("content_block_start", {
-                            type: "content_block_start",
-                            index: currentContentIndex,
-                            content_block: { type: "text", text: "" },
-                          });
-                          // Recursion via loop
-                        }
+                        
+                        // Transition back to text mode if anything remains or follows
+                        isThinking = true; 
+                        
+                        enqueue("content_block_start", {
+                          type: "content_block_start",
+                          index: currentContentIndex,
+                          content_block: { type: "text", text: "" },
+                        });
+                        // currentContentIndex is NOT incremented yet, it will be incremented 
+                        // when this new block is stopped or another block starts.
+                        // However, we should increment the offset since we started a new block manually.
+                        indexOffset++; 
                       } else {
-                        // No tags found, and not in thinking mode. 
-                        // If there is text, it might be the final response or more thinking.
                         if (textBuffer.trim()) {
-                          enqueue("content_block_start", {
-                            type: "content_block_start",
-                            index: currentContentIndex,
-                            content_block: { type: "text", text: "" },
-                          });
                           enqueue("content_block_delta", {
                             type: "content_block_delta",
                             index: currentContentIndex,
@@ -727,6 +753,7 @@ export class BedrockTransformer implements Transformer {
                     }
                   }
                 } else {
+
                   // DeepSeek / Normal text with <think> tags logic (existing)
                   while (textBuffer.length > 0) {
                     if (!isThinking) {
@@ -821,12 +848,20 @@ export class BedrockTransformer implements Transformer {
 
             // 4. Handle Content Block Stop
             if (chunk.contentBlockStop) {
+              // For Kimi, ignore native toolUse stop events
+              // Since we track hasStartedAnyContentBlock and currentContentIndex, we can be selective. 
+              const index = (chunk.contentBlockStop.index ?? currentContentIndex) + indexOffset;
+              
+              if (isKimi && index < currentContentIndex) {
+                 if (logger) logger.trace({ index }, "Kimi: Ignoring stop for skipped native block");
+                 continue;
+              }
+
               enqueue("content_block_stop", {
                 type: "content_block_stop",
-                index: chunk.contentBlockStop.index ?? currentContentIndex,
+                index: index,
               });
-              currentContentIndex =
-                (chunk.contentBlockStop.index ?? currentContentIndex) + 1;
+              currentContentIndex = index + 1;
               hasStartedAnyContentBlock = false;
             }
 
@@ -995,12 +1030,15 @@ export class BedrockTransformer implements Transformer {
           }
         }
       } else if (block.toolUse) {
-        content.push({
-          type: "tool_use",
-          id: block.toolUse.toolUseId,
-          name: block.toolUse.name,
-          input: block.toolUse.input,
-        });
+        // For Kimi, we rely on tag-based parsing in block.text, so ignore native toolUse
+        if (!isKimi) {
+          content.push({
+            type: "tool_use",
+            id: block.toolUse.toolUseId,
+            name: block.toolUse.name,
+            input: block.toolUse.input,
+          });
+        }
       }
     });
 
