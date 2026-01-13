@@ -137,12 +137,17 @@ export class ConfigService {
   }
 
   public getHttpsProxy(): string | undefined {
-    return (
+    const proxy = (
       this.get("HTTPS_PROXY") ||
       this.get("https_proxy") ||
       this.get("httpsProxy") ||
       this.get("PROXY_URL")
     );
+    
+    if (typeof proxy === 'string') {
+      return proxy.replace(/^["']|["']$/g, "").trim();
+    }
+    return proxy;
   }
 
   public has(key: keyof AppConfig): boolean {
