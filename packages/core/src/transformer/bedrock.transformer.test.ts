@@ -294,7 +294,7 @@ describe('BedrockTransformer', () => {
     // Should yield tool_use content block
     expect(events).toContain('\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tc_bedrock_');
     expect(events).toContain('\"name\":\"get_weather\"');
-    expect(events).toContain('\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"location\\\": \\\"Beijing\\\"}\"}');
+    expect(events).toContain('\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"location\\\":\\\"Beijing\\\"}\"}');
   });
 
   it('should detect and block loops', async () => {

@@ -138,6 +138,9 @@ importers:
       '@huggingface/tokenizers':
         specifier: ^0.0.6
         version: 0.0.6
+      '@smithy/node-http-handler':
+        specifier: ^4.4.7
+        version: 4.4.7
       '@smithy/protocol-http':
         specifier: ^5.3.7
         version: 5.3.7
@@ -156,6 +159,9 @@ importers:
       google-auth-library:
         specifier: ^10.1.0
         version: 10.4.0
+      https-proxy-agent:
+        specifier: ^7.0.6
+        version: 7.0.6
       json5:
         specifier: ^2.2.3
         version: 2.2.3

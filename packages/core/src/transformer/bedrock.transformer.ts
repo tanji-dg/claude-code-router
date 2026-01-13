@@ -7,6 +7,8 @@ import {
   ToolConfiguration,
 } from "@aws-sdk/client-bedrock-runtime";
 import { fromNodeProviderChain } from "@aws-sdk/credential-providers";
+import { NodeHttpHandler } from "@smithy/node-http-handler";
+import { HttpsProxyAgent } from "https-proxy-agent";
 import { LLMProvider, UnifiedChatRequest, UnifiedMessage, UnifiedTool } from "../types/llm";
 import { Transformer, TransformerContext, TransformerOptions } from "../types/transformer";
 import { v4 as uuidv4 } from "uuid";
@@ -37,10 +39,23 @@ export class BedrockTransformer implements Transformer {
     }
 
     const credentials = await this.getCredentials();
+
+    // Setup proxy if configured
+    const httpsProxy = context.req?.server?.configService?.getHttpsProxy();
+    let requestHandler: NodeHttpHandler | undefined;
+
+    if (httpsProxy) {
+      this.logger?.info({ proxy: httpsProxy }, "Using proxy for Bedrock request");
+      requestHandler = new NodeHttpHandler({
+        httpsAgent: new HttpsProxyAgent(httpsProxy),
+      });
+    }
+
     const client = new BedrockRuntimeClient({
       region: this.region,
       credentials,
       endpoint: provider.baseUrl && provider.baseUrl.startsWith("http") ? provider.baseUrl : undefined,
+      requestHandler,
     });
 
     try {
@@ -337,7 +352,8 @@ export class BedrockTransformer implements Transformer {
               } else if (start.reasoningContent) {
                 enqueue("content_block_start", { type: "content_block_start", index, content_block: { type: "thinking", thinking: "" } });
               } else {
-                enqueue("content_block_start", { type: "content_block_start", index, content_block: { type: "text", text: "" } });
+                const type = isTagBasedToolUse ? "thinking" : "text";
+                enqueue("content_block_start", { type: "content_block_start", index, content_block: { type, [type]: "" } });
                 if (isTagBasedToolUse) isThinking = true;
               }
             }
@@ -348,7 +364,7 @@ export class BedrockTransformer implements Transformer {
               const index = (chunk.contentBlockDelta.index ?? currentContentIndex) + indexOffset;
               currentContentIndex = index;
 
-              if (!hasStartedAnyContentBlock) {
+              if (!hasStartedAnyContentBlock && !isTagBasedToolUse) {
                 const type = delta.reasoningContent ? "thinking" : "text";
                 enqueue("content_block_start", { type: "content_block_start", index, content_block: { type, [type]: "" } });
                 if (isTagBasedToolUse && type === "text") isThinking = true;
@@ -379,7 +395,14 @@ export class BedrockTransformer implements Transformer {
                       const startIdx = (sIdx !== -1 && cIdx !== -1) ? Math.min(sIdx, cIdx) : (sIdx !== -1 ? sIdx : cIdx);
                       if (startIdx !== -1) {
                         const txt = textBuffer.substring(0, startIdx);
-                        if (txt) enqueue("content_block_delta", { type: "content_block_delta", index: currentContentIndex, delta: { type: "text_delta", text: txt } });
+                        if (txt) {
+                          const type = isThinking ? "thinking_delta" : "text_delta";
+                          enqueue("content_block_delta", { 
+                            type: "content_block_delta", 
+                            index: currentContentIndex, 
+                            delta: { type, [type.replace("_delta", "")]: txt } 
+                          });
+                        }
                         enqueue("content_block_stop", { type: "content_block_stop", index: currentContentIndex });
                         currentContentIndex++; indexOffset++; isThinking = false; hasStartedAnyContentBlock = false;
                         textBuffer = textBuffer.substring(startIdx + (startIdx === sIdx ? toolSectionBeginTag.length : 0));
@@ -388,10 +411,22 @@ export class BedrockTransformer implements Transformer {
                                            textBuffer.match(/<\|?t?o?o?l?_?c?a?l?l?_?b?e?g?i?n\|?$/);
                         if (partialMatch && partialMatch.index !== undefined) {
                           const safe = textBuffer.substring(0, partialMatch.index);
-                          if (safe) enqueue("content_block_delta", { type: "content_block_delta", index: currentContentIndex, delta: { type: "text_delta", text: safe } });
+                          if (safe) {
+                            const type = isThinking ? "thinking_delta" : "text_delta";
+                            enqueue("content_block_delta", { 
+                              type: "content_block_delta", 
+                              index: currentContentIndex, 
+                              delta: { type, [type.replace("_delta", "")]: safe } 
+                            });
+                          }
                           textBuffer = textBuffer.substring(partialMatch.index); break;
                         } else {
-                          enqueue("content_block_delta", { type: "content_block_delta", index: currentContentIndex, delta: { type: "text_delta", text: textBuffer } });
+                          const type = isThinking ? "thinking_delta" : "text_delta";
+                          enqueue("content_block_delta", { 
+                            type: "content_block_delta", 
+                            index: currentContentIndex, 
+                            delta: { type, [type.replace("_delta", "")]: textBuffer } 
+                          });
                           textBuffer = "";
                         }
                       }
@@ -566,8 +601,45 @@ export class BedrockTransformer implements Transformer {
     const content: any[] = [];
     if (outputMessage?.content) {
       outputMessage.content.forEach((block: any) => {
+        if (block.reasoningContent?.reasoningText?.text) {
+          content.push({ 
+            type: "thinking", 
+            thinking: block.reasoningContent.reasoningText.text,
+            signature: block.reasoningContent.reasoningText.signature
+          });
+        }
         if (block.text) {
-          content.push({ type: "text", text: block.text });
+          let text = block.text;
+          let currentIsThinking = false;
+          while (text.length > 0) {
+            if (!currentIsThinking) {
+              const thinkStartIdx = text.indexOf("<think>");
+              if (thinkStartIdx !== -1) {
+                const beforeThink = text.substring(0, thinkStartIdx);
+                if (beforeThink.trim()) {
+                  content.push({ type: "text", text: beforeThink });
+                }
+                currentIsThinking = true;
+                text = text.substring(thinkStartIdx + 7);
+              } else {
+                content.push({ type: "text", text: text });
+                break;
+              }
+            } else {
+              const thinkEndIdx = text.indexOf("</think>");
+              if (thinkEndIdx !== -1) {
+                const thinkingContent = text.substring(0, thinkEndIdx);
+                if (thinkingContent.trim()) {
+                  content.push({ type: "thinking", thinking: thinkingContent });
+                }
+                currentIsThinking = false;
+                text = text.substring(thinkEndIdx + 8);
+              } else {
+                content.push({ type: "thinking", thinking: text });
+                break;
+              }
+            }
+          }
         } else if (block.toolUse) {
           content.push({
             type: "tool_use",
