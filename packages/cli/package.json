@@ -7,7 +7,7 @@
   },
   "scripts": {
     "build": "node ../../scripts/build-cli.js",
-    "dev": "ts-node src/cli.ts"
+    "dev": "ts-node --transpile-only src/cli.ts"
   },
   "keywords": [
     "claude",
@@ -17,6 +17,18 @@
   ],
   "author": "musistudio",
   "license": "MIT",
+  "dependencies": {
+    "json5": "^2.2.3",
+    "shell-quote": "^1.8.3",
+    "minimist": "^1.2.8",
+    "@inquirer/prompts": "^5.0.0",
+    "@inquirer/input": "^2.1.0",
+    "@inquirer/confirm": "^3.1.22",
+    "@inquirer/select": "^2.3.0",
+    "@inquirer/password": "^2.1.22",
+    "@inquirer/checkbox": "^2.3.0",
+    "@inquirer/editor": "^2.1.22"
+  },
   "devDependencies": {
     "@CCR/server": "workspace:*",
     "@CCR/shared": "workspace:*",

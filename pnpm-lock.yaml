@@ -68,6 +68,37 @@ importers:
         version: 3.4.19(tsx@4.21.0)
 
   packages/cli:
+    dependencies:
+      '@inquirer/checkbox':
+        specifier: ^2.3.0
+        version: 2.5.0
+      '@inquirer/confirm':
+        specifier: ^3.1.22
+        version: 3.2.0
+      '@inquirer/editor':
+        specifier: ^2.1.22
+        version: 2.2.0
+      '@inquirer/input':
+        specifier: ^2.1.0
+        version: 2.3.0
+      '@inquirer/password':
+        specifier: ^2.1.22
+        version: 2.2.0
+      '@inquirer/prompts':
+        specifier: ^5.0.0
+        version: 5.5.0
+      '@inquirer/select':
+        specifier: ^2.3.0
+        version: 2.5.0
+      json5:
+        specifier: ^2.2.3
+        version: 2.2.3
+      minimist:
+        specifier: ^1.2.8
+        version: 1.2.8
+      shell-quote:
+        specifier: ^1.8.3
+        version: 1.8.3
     devDependencies:
       '@CCR/server':
         specifier: workspace:*
@@ -75,9 +106,6 @@ importers:
       '@CCR/shared':
         specifier: workspace:*
         version: link:../shared
-      '@inquirer/prompts':
-        specifier: ^5.0.0
-        version: 5.5.0
       '@types/archiver':
         specifier: ^7.0.0
         version: 7.0.0
@@ -96,9 +124,6 @@ importers:
       find-process:
         specifier: ^2.0.0
         version: 2.0.0
-      minimist:
-        specifier: ^1.2.8
-        version: 1.2.8
       openurl:
         specifier: ^1.1.1
         version: 1.1.1

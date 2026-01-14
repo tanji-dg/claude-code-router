@@ -363,8 +363,9 @@ export class BedrockTransformer implements Transformer {
               if (tagIdx !== -1) {
                 const leadingText = textBuffer.substring(0, tagIdx);
                 if (leadingText) {
-                  if (!isBlockStarted) anthropicStart({ type: isThinking ? "thinking" : "text", [isThinking ? "thinking" : "text" ]: "" });
-                  anthropicDelta({ type: isThinking ? "thinking_delta" : "text_delta", [isThinking ? "thinking_delta" : "text_delta" ]: leadingText });
+                  const type = isThinking ? "thinking" : "text";
+                  if (!isBlockStarted) anthropicStart({ type, [type]: "" });
+                  anthropicDelta({ type: `${type}_delta`, [type]: leadingText });
                 }
                 
                 anthropicStop();
@@ -383,16 +384,18 @@ export class BedrockTransformer implements Transformer {
                 if (partialMatch && partialMatch.index !== undefined) {
                   const safe = textBuffer.substring(0, partialMatch.index);
                   if (safe) {
-                    if (!isBlockStarted) anthropicStart({ type: isThinking ? "thinking" : "text", [isThinking ? "thinking" : "text" ]: "" });
-                    anthropicDelta({ type: isThinking ? "thinking_delta" : "text_delta", [isThinking ? "thinking_delta" : "text_delta" ]: safe });
+                    const type = isThinking ? "thinking" : "text";
+                    if (!isBlockStarted) anthropicStart({ type, [type]: "" });
+                    anthropicDelta({ type: `${type}_delta`, [type]: safe });
                   }
                   textBuffer = textBuffer.substring(partialMatch.index);
                   break;
                 }
 
                 if (textBuffer) {
-                  if (!isBlockStarted) anthropicStart({ type: isThinking ? "thinking" : "text", [isThinking ? "thinking" : "text" ]: "" });
-                  anthropicDelta({ type: isThinking ? "thinking_delta" : "text_delta", [isThinking ? "thinking_delta" : "text_delta" ]: textBuffer });
+                  const type = isThinking ? "thinking" : "text";
+                  if (!isBlockStarted) anthropicStart({ type, [type]: "" });
+                  anthropicDelta({ type: `${type}_delta`, [type]: textBuffer });
                   textBuffer = "";
                 }
                 break;
@@ -596,8 +599,9 @@ export class BedrockTransformer implements Transformer {
           }
 
           if (textBuffer) {
-            if (!isBlockStarted) anthropicStart({ type: isThinking ? "thinking" : "text", [isThinking ? "thinking" : "text" ]: "" });
-            anthropicDelta({ type: isThinking ? "thinking_delta" : "text_delta", [isThinking ? "thinking_delta" : "text_delta" ]: textBuffer });
+            const type = isThinking ? "thinking" : "text";
+            if (!isBlockStarted) anthropicStart({ type, [type]: "" });
+            anthropicDelta({ type: `${type}_delta`, [type]: textBuffer });
           }
           anthropicStop();
 
