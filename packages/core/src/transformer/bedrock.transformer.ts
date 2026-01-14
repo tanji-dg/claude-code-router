@@ -261,7 +261,7 @@ export class BedrockTransformer implements Transformer {
             : [{ text: typeof c.content === "string" ? c.content : JSON.stringify(c.content) }];
           blocks.push({ toolResult: { toolUseId: c.tool_use_id, content: innerContent, status: c.is_error ? "error" : "success" } });
         } else if (c.type === "thinking") {
-          blocks.push({ reasoningContent: { reasoningText: { text: c.thinking, signature: c.signature } } as any });
+          blocks.push({ reasoningContent: { reasoningText: { text: c.thinking, signature: c.signature } } } as any);
         }
       });
     }
@@ -282,6 +282,9 @@ export class BedrockTransformer implements Transformer {
 
     return new ReadableStream({
       async start(controller) {
+        let anthropicIndex = 0;
+        let isBlockStarted = false;
+
         const enqueue = (event: string, data: any) => {
           try {
             const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -293,6 +296,28 @@ export class BedrockTransformer implements Transformer {
             if (logger) {
               logger.error({ error: e, event }, `SSE Enqueue failed`);
             }
+          }
+        };
+
+        const anthropicStart = (content_block: any) => {
+          if (isBlockStarted) anthropicStop();
+          enqueue("content_block_start", { type: "content_block_start", index: anthropicIndex, content_block });
+          isBlockStarted = true;
+        };
+
+        const anthropicDelta = (delta: any) => {
+          if (!isBlockStarted) {
+            const type = delta.thinking || delta.type === "thinking_delta" ? "thinking" : "text";
+            anthropicStart({ type, [type]: "" });
+          }
+          enqueue("content_block_delta", { type: "content_block_delta", index: anthropicIndex, delta });
+        };
+
+        const anthropicStop = () => {
+          if (isBlockStarted) {
+            enqueue("content_block_stop", { type: "content_block_stop", index: anthropicIndex });
+            anthropicIndex++;
+            isBlockStarted = false;
           }
         };
 
@@ -312,17 +337,104 @@ export class BedrockTransformer implements Transformer {
           message: { id: messageId, type: "message", role: "assistant", content: [], model, stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
         });
 
-        let currentContentIndex = 0;
-        let indexOffset = 0;
         let totalInputTokens = 0;
         let totalOutputTokens = 0;
         let finalStopReason = "end_turn";
-        let hasStartedAnyContentBlock = false;
-        let isThinking = false;
-        let textBuffer = "";
-        let fullResponseText = ""; // Added to collect full response text
-        let pendingToolUseStart: any = null;
+        let isInsideToolSection = false;
         const isTagBasedToolUse = model.includes("kimi") || model.includes("moonshot");
+        let isThinking = isTagBasedToolUse;
+        let textBuffer = "";
+        let fullResponseText = "";
+        let pendingToolUseStart: any = null;
+
+        const processKimiTags = () => {
+          const toolSectionStartTag = "<|tool_calls_section_begin|>";
+          const toolSectionEndTag = "<|tool_calls_section_end|>";
+          const toolStartTag = "<|tool_call_begin|>";
+          const toolArgStartTag = "<|tool_call_argument_begin|>";
+          const toolEndTag = "<|tool_call_end|>";
+
+          while (true) {
+            if (!isInsideToolSection) {
+              const sIdx = textBuffer.indexOf(toolSectionStartTag);
+              const tStartIdx = textBuffer.indexOf(toolStartTag);
+              const tagIdx = (sIdx !== -1 && tStartIdx !== -1) ? Math.min(sIdx, tStartIdx) : (sIdx !== -1 ? sIdx : tStartIdx);
+
+              if (tagIdx !== -1) {
+                const leadingText = textBuffer.substring(0, tagIdx);
+                if (leadingText) {
+                  if (!isBlockStarted) anthropicStart({ type: isThinking ? "thinking" : "text", [isThinking ? "thinking" : "text" ]: "" });
+                  anthropicDelta({ type: isThinking ? "thinking_delta" : "text_delta", [isThinking ? "thinking_delta" : "text_delta" ]: leadingText });
+                }
+                
+                anthropicStop();
+
+                if (tagIdx === sIdx) {
+                  textBuffer = textBuffer.substring(sIdx + toolSectionStartTag.length);
+                  isInsideToolSection = true;
+                } else {
+                  isInsideToolSection = true; 
+                  textBuffer = textBuffer.substring(tStartIdx);
+                }
+                continue;
+              } else {
+                const partialMatch = textBuffer.match(/<\|?t?o?o?l?_?c?a?l?l?s?_?s?e?c?t?i?o?n?_?b?e?g?i?n\|?$/) || 
+                                   textBuffer.match(/<\|?t?o?o?l?_?c?a?l?_?b?e?g?i?n\|?$/);
+                if (partialMatch && partialMatch.index !== undefined) {
+                  const safe = textBuffer.substring(0, partialMatch.index);
+                  if (safe) {
+                    if (!isBlockStarted) anthropicStart({ type: isThinking ? "thinking" : "text", [isThinking ? "thinking" : "text" ]: "" });
+                    anthropicDelta({ type: isThinking ? "thinking_delta" : "text_delta", [isThinking ? "thinking_delta" : "text_delta" ]: safe });
+                  }
+                  textBuffer = textBuffer.substring(partialMatch.index);
+                  break;
+                }
+
+                if (textBuffer) {
+                  if (!isBlockStarted) anthropicStart({ type: isThinking ? "thinking" : "text", [isThinking ? "thinking" : "text" ]: "" });
+                  anthropicDelta({ type: isThinking ? "thinking_delta" : "text_delta", [isThinking ? "thinking_delta" : "text_delta" ]: textBuffer });
+                  textBuffer = "";
+                }
+                break;
+              }
+            } else {
+              const eIdx = textBuffer.indexOf(toolSectionEndTag);
+              const tStartIdx = textBuffer.indexOf(toolStartTag);
+
+              if (tStartIdx !== -1 && (eIdx === -1 || tStartIdx < eIdx)) {
+                const argStartIdx = textBuffer.indexOf(toolArgStartTag, tStartIdx);
+                const tEndIdx = textBuffer.indexOf(toolEndTag, tStartIdx);
+
+                if (argStartIdx !== -1 && tEndIdx !== -1 && argStartIdx < tEndIdx) {
+                  const toolRaw = textBuffer.substring(tStartIdx + toolStartTag.length, argStartIdx).trim();
+                  const argsRaw = textBuffer.substring(argStartIdx + toolArgStartTag.length, tEndIdx).trim();
+
+                  const parts = toolRaw.split(".");
+                  const toolName = parts[parts.length - 1].split(":")[0];
+                  const toolId = `tc_bedrock_${uuidv4().substring(0, 8)}`;
+
+                  anthropicStart({ type: "tool_use", id: toolId, name: toolName, input: {} });
+                  anthropicDelta({ type: "input_json_delta", partial_json: argsRaw });
+                  anthropicStop();
+
+                  textBuffer = textBuffer.substring(tEndIdx + toolEndTag.length);
+                  continue;
+                } else break;
+              } else if (eIdx !== -1) {
+                const leadingInTool = textBuffer.substring(0, eIdx);
+                if (leadingInTool.trim()) {
+                   if (!isBlockStarted) anthropicStart({ type: "text", text: "" });
+                   anthropicDelta({ type: "text_delta", text: leadingInTool });
+                }
+                textBuffer = textBuffer.substring(eIdx + toolSectionEndTag.length);
+                isThinking = false;
+                isInsideToolSection = false;
+                anthropicStop();
+                continue;
+              } else break;
+            }
+          }
+        };
 
         try {
           for await (const chunk of bedrockStream) {
@@ -333,46 +445,36 @@ export class BedrockTransformer implements Transformer {
             if (chunk.contentBlockStart) {
               const start = chunk.contentBlockStart.start;
               if (isTagBasedToolUse && start.toolUse) continue;
-              const index = (chunk.contentBlockStart.index ?? currentContentIndex) + indexOffset;
-              currentContentIndex = index;
-              hasStartedAnyContentBlock = true;
-
+              
               if (start.toolUse) {
                 const name = start.toolUse.name;
-                const startEvent = { 
-                  type: "content_block_start", 
-                  index, 
-                  content_block: { type: "tool_use", id: start.toolUse.toolUseId, name, input: {} } 
-                };
+                const toolBlock = { type: "tool_use", id: start.toolUse.toolUseId, name, input: {} };
                 if ((name.startsWith("tc_") || name.startsWith("tooluse_")) && availableTools) {
-                  pendingToolUseStart = startEvent;
+                  pendingToolUseStart = toolBlock;
                 } else {
-                  enqueue("content_block_start", startEvent);
+                  anthropicStart(toolBlock);
                 }
               } else if (start.reasoningContent) {
-                enqueue("content_block_start", { type: "content_block_start", index, content_block: { type: "thinking", thinking: "" } });
+                anthropicStart({ type: "thinking", thinking: "" });
               } else {
                 const type = isTagBasedToolUse ? "thinking" : "text";
-                enqueue("content_block_start", { type: "content_block_start", index, content_block: { type, [type]: "" } });
-                if (isTagBasedToolUse) isThinking = true;
+                anthropicStart({ type, [type]: "" });
               }
             }
 
             if (chunk.contentBlockDelta) {
               const delta = chunk.contentBlockDelta.delta;
               if (isTagBasedToolUse && delta.toolUse) continue;
-              const index = (chunk.contentBlockDelta.index ?? currentContentIndex) + indexOffset;
-              currentContentIndex = index;
-
-              if (!hasStartedAnyContentBlock && !isTagBasedToolUse) {
-                const type = delta.reasoningContent ? "thinking" : "text";
-                enqueue("content_block_start", { type: "content_block_start", index, content_block: { type, [type]: "" } });
-                if (isTagBasedToolUse && type === "text") isThinking = true;
-                hasStartedAnyContentBlock = true;
-              }
 
               if (delta.reasoningContent?.text) {
-                enqueue("content_block_delta", { type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: delta.reasoningContent.text } });
+                fullResponseText += delta.reasoningContent.text;
+                if (isTagBasedToolUse) {
+                  textBuffer += delta.reasoningContent.text;
+                  processKimiTags();
+                } else {
+                  if (!isBlockStarted) anthropicStart({ type: "thinking", thinking: "" });
+                  anthropicDelta({ type: "thinking_delta", thinking: delta.reasoningContent.text });
+                }
                 continue;
               }
 
@@ -380,86 +482,7 @@ export class BedrockTransformer implements Transformer {
                 textBuffer += delta.text;
                 fullResponseText += delta.text;
                 if (isTagBasedToolUse) {
-                  const toolSectionBeginTag = "<|tool_calls_section_begin|>";
-                  const toolSectionEndTag = "<|tool_calls_section_end|>";
-                  const toolCallBeginTag = "<|tool_call_begin|>";
-                  const toolCallArgumentBeginTag = "<|tool_call_argument_begin|>";
-                  const toolCallEndTag = "<|tool_call_end|>";
-
-                  let lastLen = -1;
-                  while (textBuffer.length > 0 && textBuffer.length !== lastLen) {
-                    lastLen = textBuffer.length;
-                    if (isThinking) {
-                      const sIdx = textBuffer.indexOf(toolSectionBeginTag);
-                      const cIdx = textBuffer.indexOf(toolCallBeginTag);
-                      const startIdx = (sIdx !== -1 && cIdx !== -1) ? Math.min(sIdx, cIdx) : (sIdx !== -1 ? sIdx : cIdx);
-                      if (startIdx !== -1) {
-                        const txt = textBuffer.substring(0, startIdx);
-                        if (txt) {
-                          const type = isThinking ? "thinking_delta" : "text_delta";
-                          enqueue("content_block_delta", { 
-                            type: "content_block_delta", 
-                            index: currentContentIndex, 
-                            delta: { type, [type.replace("_delta", "")]: txt } 
-                          });
-                        }
-                        enqueue("content_block_stop", { type: "content_block_stop", index: currentContentIndex });
-                        currentContentIndex++; indexOffset++; isThinking = false; hasStartedAnyContentBlock = false;
-                        textBuffer = textBuffer.substring(startIdx + (startIdx === sIdx ? toolSectionBeginTag.length : 0));
-                      } else {
-                        const partialMatch = textBuffer.match(/<\|?t?o?o?l?_?c?a?l?l?s?_?s?e?c?t?i?o?n?_?b?e?g?i?n\|?$/) || 
-                                           textBuffer.match(/<\|?t?o?o?l?_?c?a?l?l?_?b?e?g?i?n\|?$/);
-                        if (partialMatch && partialMatch.index !== undefined) {
-                          const safe = textBuffer.substring(0, partialMatch.index);
-                          if (safe) {
-                            const type = isThinking ? "thinking_delta" : "text_delta";
-                            enqueue("content_block_delta", { 
-                              type: "content_block_delta", 
-                              index: currentContentIndex, 
-                              delta: { type, [type.replace("_delta", "")]: safe } 
-                            });
-                          }
-                          textBuffer = textBuffer.substring(partialMatch.index); break;
-                        } else {
-                          const type = isThinking ? "thinking_delta" : "text_delta";
-                          enqueue("content_block_delta", { 
-                            type: "content_block_delta", 
-                            index: currentContentIndex, 
-                            delta: { type, [type.replace("_delta", "")]: textBuffer } 
-                          });
-                          textBuffer = "";
-                        }
-                      }
-                    } else {
-                      const cIdx = textBuffer.indexOf(toolCallBeginTag);
-                      const eIdx = textBuffer.indexOf(toolSectionEndTag);
-                      if (cIdx !== -1) {
-                        const aIdx = textBuffer.indexOf(toolCallArgumentBeginTag, cIdx);
-                        const ceIdx = textBuffer.indexOf(toolCallEndTag, cIdx);
-                        if (aIdx !== -1 && ceIdx !== -1) {
-                          const name = textBuffer.substring(cIdx + toolCallBeginTag.length, aIdx).trim();
-                          const args = textBuffer.substring(aIdx + toolCallArgumentBeginTag.length, ceIdx).trim();
-                          let fName = name;
-                          if (name.startsWith('tc_') || name.startsWith('tooluse_')) {
-                            const recovered = recoverToolName(args);
-                            if (recovered) fName = recovered;
-                          } else {
-                            const m = name.match(/(?:functions\.)?(\w+)(?::(\d+))?/);
-                            if (m) fName = m[1];
-                          }
-                          let pArgs = {}; try { pArgs = JSON.parse(args); if (fName === 'Read' && pArgs['file'] && !pArgs['file_path']) { pArgs['file_path'] = pArgs['file']; delete pArgs['file']; } } catch(e){}
-                          enqueue("content_block_start", { type: "content_block_start", index: currentContentIndex, content_block: { type: "tool_use", id: name.startsWith('tc_') ? name : `tc_bedrock_${uuidv4().substring(0, 8)}`, name: fName, input: {} } });
-                          enqueue("content_block_delta", { type: "content_block_delta", index: currentContentIndex, delta: { type: "input_json_delta", partial_json: JSON.stringify(pArgs) } });
-                          enqueue("content_block_stop", { type: "content_block_stop", index: currentContentIndex });
-                          currentContentIndex++; indexOffset++; textBuffer = textBuffer.substring(ceIdx + toolCallEndTag.length);
-                        } else break;
-                      } else if (eIdx !== -1) {
-                        textBuffer = textBuffer.substring(eIdx + toolSectionEndTag.length); isThinking = true; hasStartedAnyContentBlock = false; indexOffset++;
-                      } else {
-                        if (textBuffer.trim()) { enqueue("content_block_delta", { type: "content_block_delta", index: currentContentIndex, delta: { type: "text_delta", text: textBuffer } }); textBuffer = ""; } else break;
-                      }
-                    }
-                  }
+                  processKimiTags();
                 } else {
                   let lastThinkLen = -1;
                   while (textBuffer.length > 0 && textBuffer.length !== lastThinkLen) {
@@ -468,16 +491,26 @@ export class BedrockTransformer implements Transformer {
                       const tIdx = textBuffer.indexOf("<think>");
                       if (tIdx !== -1) {
                         const pre = textBuffer.substring(0, tIdx);
-                        if (pre) enqueue("content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text: pre } });
-                        isThinking = true; textBuffer = textBuffer.substring(tIdx + 7);
+                        if (pre) {
+                          if (!isBlockStarted) anthropicStart({ type: "text", text: "" });
+                          anthropicDelta({ type: "text_delta", text: pre });
+                        }
+                        anthropicStop();
+                        isThinking = true; 
+                        textBuffer = textBuffer.substring(tIdx + 7);
+                        anthropicStart({ type: "thinking", thinking: "" });
                       } else {
                         const partialTagMatch = textBuffer.match(/<t?h?i?n?k?$/);
                         if (partialTagMatch && partialTagMatch.index !== undefined) {
                           const safe = textBuffer.substring(0, partialTagMatch.index);
-                          if (safe) enqueue("content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text: safe } });
+                          if (safe) {
+                            if (!isBlockStarted) anthropicStart({ type: "text", text: "" });
+                            anthropicDelta({ type: "text_delta", text: safe });
+                          }
                           textBuffer = textBuffer.substring(partialTagMatch.index); break;
                         } else {
-                          enqueue("content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text: textBuffer } });
+                          if (!isBlockStarted) anthropicStart({ type: "text", text: "" });
+                          anthropicDelta({ type: "text_delta", text: textBuffer });
                           textBuffer = "";
                         }
                       }
@@ -485,16 +518,26 @@ export class BedrockTransformer implements Transformer {
                       const eIdx = textBuffer.indexOf("</think>");
                       if (eIdx !== -1) {
                         const thk = textBuffer.substring(0, eIdx);
-                        if (thk) enqueue("content_block_delta", { type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: thk } });
-                        isThinking = false; textBuffer = textBuffer.substring(eIdx + 8);
+                        if (thk) {
+                          if (!isBlockStarted) anthropicStart({ type: "thinking", thinking: "" });
+                          anthropicDelta({ type: "thinking_delta", thinking: thk });
+                        }
+                        anthropicStop();
+                        isThinking = false; 
+                        textBuffer = textBuffer.substring(eIdx + 8);
+                        anthropicStart({ type: "text", text: "" });
                       } else {
                         const partialTagMatch = textBuffer.match(/<(\/t?h?i?n?k?)?$/);
                         if (partialTagMatch && partialTagMatch.index !== undefined) {
                           const safe = textBuffer.substring(0, partialTagMatch.index);
-                          if (safe) enqueue("content_block_delta", { type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: safe } });
+                          if (safe) {
+                            if (!isBlockStarted) anthropicStart({ type: "thinking", thinking: "" });
+                            anthropicDelta({ type: "thinking_delta", thinking: safe });
+                          }
                           textBuffer = textBuffer.substring(partialTagMatch.index); break;
                         } else {
-                          enqueue("content_block_delta", { type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: textBuffer } });
+                          if (!isBlockStarted) anthropicStart({ type: "thinking", thinking: "" });
+                          anthropicDelta({ type: "thinking_delta", thinking: textBuffer });
                           textBuffer = "";
                         }
                       }
@@ -502,44 +545,31 @@ export class BedrockTransformer implements Transformer {
                   }
                 }
               } else if (delta.toolUse) {
-                if (isKimi) continue;
+                if (isTagBasedToolUse) continue;
 
                 if (pendingToolUseStart) {
                   const guessedName = recoverToolName(delta.toolUse.input || "");
                   if (guessedName) {
-                    if (logger) logger.info({ original: pendingToolUseStart.content_block.name, recovered: guessedName }, "Recovered hallucinated tool name from arguments");
-                    pendingToolUseStart.content_block.name = guessedName;
+                    if (logger) logger.info({ original: pendingToolUseStart.name, recovered: guessedName }, "Recovered hallucinated tool name from arguments");
+                    pendingToolUseStart.name = guessedName;
                   }
-                  enqueue("content_block_start", pendingToolUseStart);
+                  anthropicStart(pendingToolUseStart);
                   pendingToolUseStart = null;
                 }
 
-                enqueue("content_block_delta", {
-                  type: "content_block_delta",
-                  index: index,
-                  delta: {
-                    type: "input_json_delta",
-                    partial_json: delta.toolUse.input,
-                  },
+                anthropicDelta({
+                  type: "input_json_delta",
+                  partial_json: delta.toolUse.input,
                 });
               }
             }
 
             if (chunk.contentBlockStop) {
-              const index = (chunk.contentBlockStop.index ?? currentContentIndex) + indexOffset;
-              
               if (pendingToolUseStart) {
-                if (logger) logger.debug("Content block stopping but pendingToolUseStart still exists, enqueuing now");
-                enqueue("content_block_start", pendingToolUseStart);
+                anthropicStart(pendingToolUseStart);
                 pendingToolUseStart = null;
               }
-
-              enqueue("content_block_stop", {
-                type: "content_block_stop",
-                index: index,
-              });
-              currentContentIndex = index + 1;
-              hasStartedAnyContentBlock = false;
+              anthropicStop();
             }
 
             if (chunk.messageStop) {
@@ -565,7 +595,12 @@ export class BedrockTransformer implements Transformer {
             }
           }
 
-          // Finalize stream
+          if (textBuffer) {
+            if (!isBlockStarted) anthropicStart({ type: isThinking ? "thinking" : "text", [isThinking ? "thinking" : "text" ]: "" });
+            anthropicDelta({ type: isThinking ? "thinking_delta" : "text_delta", [isThinking ? "thinking_delta" : "text_delta" ]: textBuffer });
+          }
+          anthropicStop();
+
           if (logger) {
             logger.info({ textLength: fullResponseText.length }, "Stream complete");
           }
@@ -602,7 +637,7 @@ export class BedrockTransformer implements Transformer {
     if (outputMessage?.content) {
       outputMessage.content.forEach((block: any) => {
         if (block.reasoningContent?.reasoningText?.text) {
-          content.push({ 
+          content.push({
             type: "thinking", 
             thinking: block.reasoningContent.reasoningText.text,
             signature: block.reasoningContent.reasoningText.signature
